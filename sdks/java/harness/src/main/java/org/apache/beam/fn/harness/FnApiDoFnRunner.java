@@ -23,6 +23,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import com.google.auto.service.AutoService;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -79,6 +80,8 @@ import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
+import org.apache.beam.sdk.transforms.InlineableFunctionProvider;
+import org.apache.beam.sdk.transforms.ProcessFunction;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker.BaseArgumentProvider;
@@ -166,6 +169,9 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
 
     @Override
     public final void addRunnerForPTransform(Context context) throws IOException {
+      if (tryAddInlineableFunctionRunner(context)) {
+        return;
+      }
 
       FnApiStateAccessor<Object> stateAccessor =
           FnApiStateAccessor.Factory.factoryForPTransformContext(context).create();
@@ -203,6 +209,140 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
           context.addIncomingTimerEndpoint(
               localName, coder, timer -> runner.processTimer(localName, timeDomain, timer));
         }
+      }
+    }
+
+    @SuppressWarnings({"unchecked", "nullness"})
+    private boolean tryAddInlineableFunctionRunner(Context context) throws IOException {
+      PTransform pTransform = context.getPTransform();
+      if (!PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())
+          || pTransform.getOutputsCount() != 1) {
+        return false;
+      }
+      ParDoPayload payload = ParDoPayload.parseFrom(pTransform.getSpec().getPayload());
+      if (!payload.getSideInputsMap().isEmpty()
+          || !payload.getStateSpecsMap().isEmpty()
+          || !payload.getTimerFamilySpecsMap().isEmpty()
+          || payload.getRequestsFinalization()) {
+        return false;
+      }
+      DoFn<?, ?> fn = ParDoTranslation.getDoFn(payload);
+      if (!(fn instanceof InlineableFunctionProvider)) {
+        return false;
+      }
+      DoFnSignature sig = DoFnSignatures.signatureForDoFn(fn);
+      if (sig.processElement().observesWindow()
+          || sig.processElement().isSplittable()
+          || sig.setup() != null
+          || sig.startBundle() != null
+          || sig.finishBundle() != null
+          || sig.teardown() != null
+          || sig.onWindowExpiration() != null) {
+        return false;
+      }
+      RehydratedComponents rehydrated =
+          RehydratedComponents.forComponents(context.getComponents())
+              .withPipeline(Pipeline.create());
+      TupleTag<?> mainOutputTag = ParDoTranslation.getMainOutputTag(payload);
+      String outPCollectionId = pTransform.getOutputsMap().get(mainOutputTag.getId());
+      if (outPCollectionId == null) {
+        return false;
+      }
+      Coder<?> outCoder =
+          rehydrated.getCoder(
+              context.getComponents().getPcollectionsOrThrow(outPCollectionId).getCoderId());
+      if (outCoder instanceof WindowedValueCoder) {
+        outCoder = ((WindowedValueCoder<?>) outCoder).getValueCoder();
+      }
+      if (outCoder instanceof SchemaCoder) {
+        return false;
+      }
+
+      String inPCollectionId = Iterables.getOnlyElement(pTransform.getInputsMap().values());
+      InlineableFunctionProvider<InputT, OutputT> provider =
+          (InlineableFunctionProvider<InputT, OutputT>) fn;
+      FnDataReceiver<WindowedValue<OutputT>> downstream =
+          (FnDataReceiver<WindowedValue<OutputT>>)
+              (FnDataReceiver) context.getPCollectionConsumer(outPCollectionId);
+      if (provider.kind() == InlineableFunctionProvider.Kind.MAP) {
+        final ProcessFunction<InputT, OutputT> mapFn =
+            (ProcessFunction<InputT, OutputT>) provider.function();
+        context.addPCollectionConsumer(
+            inPCollectionId,
+            (WindowedValue<InputT> elem) -> {
+              io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
+              if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+                try (Scope ignored = otel.makeCurrent()) {
+                  invokeInlineMap(mapFn, elem, downstream);
+                }
+              } else {
+                invokeInlineMap(mapFn, elem, downstream);
+              }
+            });
+        return true;
+      } else if (provider.kind() == InlineableFunctionProvider.Kind.FILTER) {
+        final ProcessFunction<InputT, Boolean> filterFn =
+            (ProcessFunction<InputT, Boolean>) provider.function();
+        context.addPCollectionConsumer(
+            inPCollectionId,
+            (WindowedValue<InputT> elem) -> {
+              io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
+              if (otel != null && otel != io.opentelemetry.context.Context.current()) {
+                try (Scope ignored = otel.makeCurrent()) {
+                  invokeInlineFilter(filterFn, elem, downstream);
+                }
+              } else {
+                invokeInlineFilter(filterFn, elem, downstream);
+              }
+            });
+        return true;
+      }
+      return false;
+    }
+
+    private static boolean hasChangedOtel(WindowedValue<?> elem) {
+      io.opentelemetry.context.Context curOtel = io.opentelemetry.context.Context.current();
+      io.opentelemetry.context.Context elemOtel = elem.getOpenTelemetryContext();
+      return curOtel != elemOtel
+          && !(curOtel == io.opentelemetry.context.Context.root() && elemOtel == null);
+    }
+
+    private void invokeInlineMap(
+        ProcessFunction<InputT, OutputT> mapFn,
+        WindowedValue<InputT> elem,
+        FnDataReceiver<WindowedValue<OutputT>> downstream) {
+      try {
+        OutputT mapped = mapFn.apply(elem.getValue());
+        WindowedValue<OutputT> out =
+            hasChangedOtel(elem)
+                ? WindowedValues.builder(elem).withValue(mapped).build()
+                : elem.withValue(mapped);
+        downstream.accept(out);
+      } catch (OutOfMemoryError oom) {
+        throw oom;
+      } catch (Throwable t) {
+        throw UserCodeException.wrap(t);
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void invokeInlineFilter(
+        ProcessFunction<InputT, Boolean> filterFn,
+        WindowedValue<InputT> elem,
+        FnDataReceiver<WindowedValue<OutputT>> downstream) {
+      try {
+        if (!filterFn.apply(elem.getValue())) {
+          return;
+        }
+        WindowedValue<OutputT> out =
+            hasChangedOtel(elem)
+                ? (WindowedValue<OutputT>) WindowedValues.builder(elem).build()
+                : (WindowedValue<OutputT>) elem;
+        downstream.accept(out);
+      } catch (OutOfMemoryError oom) {
+        throw oom;
+      } catch (Throwable t) {
+        throw UserCodeException.wrap(t);
       }
     }
   }
